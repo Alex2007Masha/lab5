@@ -12,7 +12,7 @@ from cyrus_beck import cyrus_beck_clip
 COLOR_BG = "#FAFAFA"  # Светло-серый фон холста (не бьет по глазам)
 COLOR_GRID = "#D0D0D0"  # Цвет координатной сетки
 COLOR_AXIS = "#888888"  # Цвет осей X и Y
-COLOR_WINDOW = "#27AE60"  # Зеленый цвет отсекающего окна
+COLOR_WINDOW = "#27AE60"  # Зеленый цвет отсекающего окна/многоугольника
 COLOR_ORIGINAL = "#E74C3C"  # Красный цвет исходных (неотсеченных) отрезков
 COLOR_CLIPPED = "#0055FF"  # Ярко-синий цвет видимых частей отрезков
 
@@ -23,7 +23,10 @@ def read_input(filename):
     Формат файла:
     1-я строка: n (количество отрезков)
     n строк: X1 Y1 X2 Y2 (координаты отрезков)
-    последняя строка: Xmin Ymin Xmax Ymax (координаты отсекающего окна)
+    строка: Xmin Ymin Xmax Ymax (координаты отсекающего окна)
+    [НОВОЕ] Если в файле есть данные дальше, они читаются как выпуклый многоугольник:
+    строка: m (количество вершин многоугольника)
+    m строк: X Y (координаты вершин)
     """
     # Открываем файл. utf-8-sig нужен, чтобы корректно прочитать файл,
     # если он сохранен в Блокноте с BOM-маркером (невидимый символ в начале файла).
@@ -55,7 +58,36 @@ def read_input(filename):
     if xmin >= xmax or ymin >= ymax:
         raise ValueError("Неверное окно: min должен быть < max")
 
-    return segments, (xmin, ymin, xmax, ymax)
+    # Читаем многоугольник для Части 2 (если он есть в файле)
+    polygon = []
+    if len(lines) > n + 2:
+        m = int(lines[n + 2])
+        if len(lines) < n + 3 + m:
+            raise ValueError("Недостаточно строк для вершин многоугольника")
+
+        for j in range(m):
+            parts = list(map(float, lines[n + 3 + j].split()))
+            if len(parts) != 2:
+                raise ValueError(f"Строка вершины {j + 1}: ожидалось 2 числа")
+            polygon.append((parts[0], parts[1]))
+
+        # Проверка обхода (чтобы был против часовой стрелки CCW)
+        # Для алгоритма Сайруса-Бека критически важно, чтобы вершины шли по часовой
+        # или против часовой, иначе он отсечет неправильную часть.
+        # Вычисляем площадь
+        area = 0.0
+        for k in range(m):
+            x1_p, y1_p = polygon[k]
+            x2_p, y2_p = polygon[(k + 1) % m]
+            area += (x1_p * y2_p - x2_p * y1_p)
+
+        # Если площадь отрицательная, значит обход по часовой стрелке.
+        # Разворачиваем список, чтобы алгоритм работал корректно.
+        if area < 0:
+            polygon.reverse()
+
+    # Возвращаем теперь еще и polygon
+    return segments, (xmin, ymin, xmax, ymax), polygon
 
 
 def nice_step(span):
@@ -90,7 +122,7 @@ class App:
         # Переменные для хранения загруженных данных
         self.segments = []
         self.window = None
-        self.polygon = None
+        self.polygon = []  # [НОВОЕ] Теперь тут хранится многоугольник
         self._resize_job = None  # Для оптимизации перерисовки при ресайзе
 
         # Настройка современных стилей для виджетов ttk
@@ -121,7 +153,8 @@ class App:
         # Легенда (справа)
         legend_frame = tk.Frame(top_bar, bg="#FFFFFF")
         legend_frame.pack(side=tk.RIGHT, padx=15)
-        self._add_legend_item(legend_frame, COLOR_WINDOW, "Окно")
+        # [НОВОЕ] Изменили текст легенды, так как теперь это может быть не только окно, но и многоугольник
+        self._add_legend_item(legend_frame, COLOR_WINDOW, "Фигура (Окно/Многоуг.)")
         self._add_legend_item(legend_frame, COLOR_ORIGINAL, "Исходные")
         self._add_legend_item(legend_frame, COLOR_CLIPPED, "Видимые")
 
@@ -178,18 +211,17 @@ class App:
             return  # Пользователь нажал "Отмена"
 
         try:
-            # Читаем данные из файла
-            self.segments, self.window = read_input(path)
+            # [НОВОЕ] Читаем данные из файла (теперь возвращает 3 значения)
+            self.segments, self.window, self.polygon = read_input(path)
             xmin, ymin, xmax, ymax = self.window
 
-            # Для алгоритма Сайруса-Бека нужен выпуклый многоугольник,
-            # заданный по часовой стрелке (или против).
-            # Прямоугольное окно - это частный случай выпуклого многоугольника.
-            # Задаем его вершины против часовой стрелки (CCW).
-            self.polygon = [
-                (xmin, ymin), (xmax, ymin),
-                (xmax, ymax), (xmin, ymax),
-            ]
+            # [НОВОЕ] Если в файле не было многоугольника (старый формат),
+            # то для Сайруса-Бека используем само окно.
+            if not self.polygon:
+                self.polygon = [
+                    (xmin, ymin), (xmax, ymin),
+                    (xmax, ymax), (xmin, ymax),
+                ]
 
             self.status.config(text=f"✅ Загружено отрезков: {len(self.segments)}", font=("Segoe UI", 10, "normal"))
             self.redraw()
@@ -224,14 +256,21 @@ class App:
         # чтобы влезть в экран.
         xs = [xmin, xmax] + [val for s in self.segments for val in (s[0], s[2])]
         ys = [ymin, ymax] + [val for s in self.segments for val in (s[1], s[3])]
+
+        # Обязательно добавляем координаты многоугольника в расчет масштаба,
+        # чтобы он не уехал за пределы экрана, если он больше окна.
+        for px, py in self.polygon:
+            xs.append(px)
+            ys.append(py)
+
         mnx, mxx = min(xs), max(xs)
         mny, mxy = min(ys), max(ys)
 
         # Добавляем отступ (margin) 15% от размера, чтобы объекты не прилипали к краям
         margin = max(mxx - mnx, mxy - mny) * 0.15 + 10
-        mnx -= margin;
+        mnx -= margin
         mxx += margin
-        mny -= margin;
+        mny -= margin
         mxy += margin
 
         span_x = max(mxx - mnx, 1e-9)  # 1e-9 защищает от деления на ноль
@@ -280,11 +319,20 @@ class App:
         if 0 < ox < w:
             canvas.create_line(ox, 0, ox, h, fill=COLOR_AXIS, width=1.5)
 
-        # --- 3. ОТРИСОВКА ОТСЕКАЮЩЕГО ОКНА (ЗЕЛЕНЫЙ) ---
-        # Находим экранные координаты левого верхнего и правого нижнего углов окна
-        x1s, y1s = tx(xmin, ymax)
-        x2s, y2s = tx(xmax, ymin)
-        canvas.create_rectangle(x1s, y1s, x2s, y2s, outline=COLOR_WINDOW, width=2)
+        # --- 3. ОТРИСОВКА ОТСЕКАЮЩЕЙ ФИГУРЫ (ЗЕЛЕНЫЙ) ---
+        if part == 1:
+            # [ЧАСТЬ 1] Рисуем прямоугольное ОКНО
+            x1s, y1s = tx(xmin, ymax)
+            x2s, y2s = tx(xmax, ymin)
+            canvas.create_rectangle(x1s, y1s, x2s, y2s, outline=COLOR_WINDOW, width=2)
+        else:
+            #Рисуем МНОГОУГОЛЬНИК по точкам
+            coords = []
+            for vx, vy in self.polygon:
+                sx, sy = tx(vx, vy)
+                coords.extend([sx, sy])
+            # create_polygon автоматически замыкает контур (соединяет последнюю точку с первой)
+            canvas.create_polygon(coords, outline=COLOR_WINDOW, fill="", width=2)
 
         # --- 4. ОТРИСОВКА ИСХОДНЫХ ОТРЕЗКОВ (КРАСНЫЕ ПУНКТИРНЫЕ) ---
         for seg in self.segments:
@@ -308,6 +356,7 @@ class App:
             if part == 1:
                 pieces = midpoint_clip(x1, y1, x2, y2, xmin, ymin, xmax, ymax)
             else:
+                # [НОВОЕ] Передаем многоугольник, загруженный из файла
                 pieces = cyrus_beck_clip(x1, y1, x2, y2, self.polygon)
 
             # pieces - это список кортежей (px1, py1, px2, py2) - видимые куски
